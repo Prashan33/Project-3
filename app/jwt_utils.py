@@ -1,31 +1,22 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
 
-import jwt  # PyJWT
+import jwt
 
 from .keys import KeyRecord
 
 
-def issue_jwt(rec: KeyRecord, expired: bool) -> str:
+def issue_jwt(signing_key: KeyRecord, subject: str, lifetime_minutes: int = 5) -> str:
     now = datetime.now(timezone.utc)
-
-    # If expired=True, use the key's expiry (already in the past)
-    # Otherwise issue a short-lived token
-    exp_dt = rec.expires_at if expired else (now + timedelta(minutes=5))
-
-    payload: Dict[str, Any] = {
-        "sub": "fake-user",
+    payload = {
+        "sub": subject,
         "iat": int(now.timestamp()),
-        "exp": int(exp_dt.timestamp()),
+        "exp": int((now + timedelta(minutes=lifetime_minutes)).timestamp()),
     }
-
-    token = jwt.encode(
+    return jwt.encode(
         payload,
-        rec.private_key,
+        signing_key.private_key,
         algorithm="RS256",
-        headers={"kid": rec.kid, "alg": "RS256", "typ": "JWT"},
+        headers={"kid": signing_key.kid, "alg": "RS256", "typ": "JWT"},
     )
-    return token
-

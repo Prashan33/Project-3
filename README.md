@@ -1,87 +1,42 @@
-# Project 1 – JWKS Server  
-**Prashan Adhikari – UNT**
+# Project 3 JWKS Server
 
----
+This project is a FastAPI JWKS server for Project 3. It stores RSA private keys encrypted in SQLite, registers users with UUIDv4 passwords hashed by Argon2, authenticates users before issuing JWTs, logs successful authentication requests, and rate-limits `POST /auth` to 10 requests per second.
 
-## Overview
+## Project 3 behavior
 
-This project implements a RESTful JWKS (JSON Web Key Set) server that:
+- `GET /.well-known/jwks.json` returns only valid non-expired public keys.
+- `POST /register` accepts `{"username": "...", "email": "..."}`, creates a UUIDv4 password, stores only the Argon2 hash, and returns the generated password.
+- `POST /auth` requires username and password, verifies the Argon2 hash, returns `401` for invalid credentials, returns `429` when the rate limit is exceeded, and logs only successful requests to `auth_logs`.
+- Private keys are stored encrypted in the `keys` table using AES-GCM with a key derived from the `NOT_MY_KEY` environment variable.
+- Database initialization ensures the `keys`, `users`, and `auth_logs` tables exist and also ensures there is always at least one valid key and one expired key.
 
-- Generates RSA key pairs with unique `kid`
-- Associates expiration timestamps with keys
-- Serves only unexpired public keys via `/jwks`
-- Issues JWTs via `/auth`
-- Issues expired JWTs when `?expired=true` is present
-- Includes a test suite with over 80% coverage
-- Passes the official `gradebot` functional tests
+## Required environment variables
 
-The server is built using **FastAPI** and **Uvicorn**.
+Set `NOT_MY_KEY` before running the app. Do not use a hardcoded production secret.
 
----
+```bash
+export NOT_MY_KEY="replace-this-with-your-own-secret"
+```
 
-## Architecture
-
-app/
-├── main.py → FastAPI app and route definitions
-├── keys.py → RSA key generation and key storage
-├── jwks.py → JWKS formatting logic
-├── jwt_utils.py → JWT signing utilities
-tests/
-└── test_server.py → Pytest test suite
-
-
----
-
-## Endpoints
-
-### `GET /jwks`
-Returns only **unexpired** public keys in JWKS format.
-
-### `POST /auth`
-Returns a signed JWT using the active key.
-
-### `POST /auth?expired=true`
-Returns a JWT signed using an expired key.
-
----
-
-## Running the Server
-
-Create virtual environment:
+## Run
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-Start server on required port 8080:
+uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
 
-python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8080
-Running Tests
-pytest --cov=app --cov-report=term-missing
-Test coverage:
+## Test
 
-TOTAL 94%
-Running Official Gradebot
-./gradebot project-1 \
-  --run "./.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8080"
-All functional requirements pass successfully.
+```bash
+pytest
+coverage run -m pytest
+coverage report -m
+```
 
+## Gradebot
 
-
-
-Security Features
-RSA key pair generation
-
-Unique kid per key
-
-Expiration timestamps enforced
-
-Expired keys excluded from JWKS
-
-Expired JWT issuance supported
-
-Proper HTTP methods and status codes
-
-Notes
-This implementation is for educational purposes only.
-In production environments, secure key storage and real authentication systems should be used.
+```bash
+./gradebot project-3 --run "./.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8080" -e NOT_MY_KEY=replace-this-with-your-own-secret
+```

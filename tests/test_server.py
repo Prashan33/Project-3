@@ -1,69 +1,122 @@
+import itertools
+import sqlite3
+from uuid import UUID
+
 import jwt
-import pytest
-from fastapi.testclient import TestClient
-
-from app.main import app, keystore
-
-client = TestClient(app)
 
 
-def get_jwks():
-    r = client.get("/.well-known/jwks.json")
-    assert r.status_code == 200
-    return r.json()
+def test_register_success(client, app_module):
+    response = client.post("/register", json={"username": "alice", "email": "alice@example.com"})
+
+    assert response.status_code == 201
+    payload = response.json()
+    assert payload["username"] == "alice"
+    assert payload["email"] == "alice@example.com"
+    UUID(payload["password"])
+
+    with sqlite3.connect(app_module.db.db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT username, email, password_hash, date_registered, last_login
+            FROM users
+            WHERE username = ?
+            """,
+            ("alice",),
+        ).fetchone()
+
+    assert row is not None
+    assert row[0] == "alice"
+    assert row[1] == "alice@example.com"
+    assert row[2].startswith("$argon2")
+    assert payload["password"] not in row[2]
+    assert row[3] is not None
+    assert row[4] is None
 
 
-def test_jwks_only_contains_unexpired_key():
-    jwks = get_jwks()
-    kids = [k["kid"] for k in jwks["keys"]]
+def test_duplicate_registration_returns_conflict(client):
+    payload = {"username": "alice", "email": "alice@example.com"}
 
-    assert keystore.active_key().kid in kids
-    assert keystore.expired_key().kid not in kids
+    first_response = client.post("/register", json=payload)
+    second_response = client.post("/register", json=payload)
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 409
 
 
-def test_auth_returns_valid_jwt_signed_by_active_key_and_kid_in_header():
-    r = client.post("/auth")
-    assert r.status_code == 200
-    token = r.json()["token"]
+def test_auth_success_returns_signed_jwt(client, app_module):
+    register_response = client.post("/register", json={"username": "bob", "email": "bob@example.com"})
+    password = register_response.json()["password"]
 
+    response = client.post("/auth", json={"username": "bob", "password": password})
+
+    assert response.status_code == 200
+    token = response.json()["token"]
     header = jwt.get_unverified_header(token)
-    assert header["kid"] == keystore.active_key().kid
+    assert header["kid"] == app_module.db.get_active_signing_key().kid
 
-    jwks = get_jwks()
-    jwk = next(k for k in jwks["keys"] if k["kid"] == header["kid"])
+    jwks_response = client.get("/.well-known/jwks.json")
+    jwk = next(key for key in jwks_response.json()["keys"] if key["kid"] == header["kid"])
     public_key = jwt.algorithms.RSAAlgorithm.from_jwk(jwk)
-
     payload = jwt.decode(token, public_key, algorithms=["RS256"])
-    assert payload["sub"] == "fake-user"
+    assert payload["sub"] == "bob"
 
 
-def test_auth_expired_query_param_issues_expired_token_and_not_in_jwks():
-    r = client.post("/auth?expired=true")
-    assert r.status_code == 200
-    token = r.json()["token"]
+def test_auth_failure_with_wrong_password_returns_401(client, app_module):
+    register_response = client.post("/register", json={"username": "carol", "email": "carol@example.com"})
+    assert register_response.status_code == 201
 
-    header = jwt.get_unverified_header(token)
-    assert header["kid"] == keystore.expired_key().kid
+    response = client.post("/auth", json={"username": "carol", "password": "wrong-password"})
 
-    jwks = get_jwks()
-    kids = [k["kid"] for k in jwks["keys"]]
-    assert header["kid"] not in kids
-
-    pub = keystore.expired_key().private_key.public_key()
-
-    # Should raise expired signature error normally
-    with pytest.raises(jwt.ExpiredSignatureError):
-        jwt.decode(token, pub, algorithms=["RS256"])
-
-    # Should verify signature if we ignore expiration
-    payload = jwt.decode(token, pub, algorithms=["RS256"], options={"verify_exp": False})
-    assert payload["sub"] == "fake-user"
+    assert response.status_code == 401
+    assert app_module.db.get_auth_logs() == []
 
 
-def test_http_methods_status_codes():
-    r = client.get("/auth")
-    assert r.status_code == 405
+def test_well_known_jwks_returns_only_valid_keys(client, app_module):
+    response = client.get("/.well-known/jwks.json")
 
-    r = client.post("/jwks")
-    assert r.status_code == 405
+    assert response.status_code == 200
+    keys = response.json()["keys"]
+    assert keys
+    returned_kids = {key["kid"] for key in keys}
+    valid_kids = {key.kid for key in app_module.db.get_valid_public_keys()}
 
+    assert returned_kids == valid_kids
+
+
+def test_successful_auth_adds_auth_log_row(client, app_module):
+    register_response = client.post("/register", json={"username": "dave", "email": "dave@example.com"})
+    password = register_response.json()["password"]
+
+    auth_response = client.post("/auth", json={"username": "dave", "password": password})
+
+    assert auth_response.status_code == 200
+    logs = app_module.db.get_auth_logs()
+    assert len(logs) == 1
+    assert logs[0]["user_id"] == app_module.db.get_user_by_username("dave").id
+    assert logs[0]["request_ip"] == "testclient"
+    assert logs[0]["request_timestamp"] is not None
+
+
+def test_auth_rate_limiter_returns_429_after_ten_requests(client, monkeypatch):
+    register_response = client.post("/register", json={"username": "erin", "email": "erin@example.com"})
+    password = register_response.json()["password"]
+    timestamps = itertools.chain([100.0] * 11, [101.5])
+
+    monkeypatch.setattr("app.rate_limiter.monotonic", lambda: next(timestamps))
+
+    for _ in range(10):
+        response = client.post("/auth", json={"username": "erin", "password": password})
+        assert response.status_code == 200
+
+    rate_limited_response = client.post("/auth", json={"username": "erin", "password": password})
+    assert rate_limited_response.status_code == 429
+
+
+def test_private_keys_are_encrypted_in_database(app_module):
+    rows = app_module.db.encrypted_key_rows()
+
+    assert rows
+    for row in rows:
+        encrypted_key = row["key"]
+        assert b"BEGIN PRIVATE KEY" not in encrypted_key
+        assert row["kid"] is not None
